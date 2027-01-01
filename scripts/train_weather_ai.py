@@ -6,7 +6,7 @@ Reanalysis is a modeled reference, not an on-site measurement.
 Only 100 m hub parks are included to avoid mixing reference heights.
 Outputs are local; no production forecast is changed.
 """
-import json, pathlib, time
+import json, pathlib, time, argparse
 import numpy as np
 import pandas as pd
 import requests
@@ -17,10 +17,13 @@ from sklearn.metrics import mean_absolute_error, mean_squared_error
 from sklearn.ensemble import HistGradientBoostingRegressor
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
-OUT = ROOT / "ai_results"
+parser=argparse.ArgumentParser()
+parser.add_argument("--source",choices=["ifs","twef"],default="ifs")
+args=parser.parse_args()
+OUT = ROOT / "ai_results" / args.source
 OUT.mkdir(exist_ok=True)
 records = []
-for path in sorted((ROOT / "data/history").glob("*.json")):
+for path in sorted((ROOT / "data/history").glob("*.json")) if args.source=="twef" else []:
     doc = json.loads(path.read_text())
     issue = pd.Timestamp(doc["generated_at"])
     for item in doc["result"]:
@@ -36,6 +39,22 @@ for path in sorted((ROOT / "data/history").glob("*.json")):
                 lon=float(p["longitud"]), issue=issue, valid=valid, lead=lead,
                 wind=r["v"], direction=r["dir"], temp=r["temp"], pressure=r["pr"],
                 physical_mw=r["mw"]))
+if args.source=="ifs":
+    src=(ROOT/"scripts/forecast.cjs").read_text()
+    parks=[p for p in json.loads(src.split("const inventory=",1)[1].split(";\nconst parks=",1)[0]) if p["escenario"]=="base" and p["buje_modelo_m"]==100]
+    for path in sorted((ROOT/"ai_results"/"ifs_runs").glob("*.json")):
+        doc=json.loads(path.read_text())
+        issue=pd.Timestamp(doc["initialization_utc"])
+        h=doc["hourly"]
+        for p in parks:
+            if (float(p["latitud"]),float(p["longitud"]))!=(float(doc["lat"]),float(doc["lon"])): continue
+            for i,t in enumerate(h["time"]):
+                valid=pd.to_datetime(t,utc=True)
+                lead=(valid-issue).total_seconds()/3600
+                if not 0<lead<=168: continue
+                vals=[h[k][i] for k in ["wind_speed_100m","wind_direction_100m","temperature_2m","surface_pressure"]]
+                if any(v is None for v in vals): continue
+                records.append(dict(park=p["parque"],lat=float(doc["lat"]),lon=float(doc["lon"]),issue=issue,valid=valid,lead=lead,wind=vals[0],direction=vals[1],temp=vals[2],pressure=vals[3]))
 if not records:
     raise SystemExit("No archived forecasts found.")
 df = pd.DataFrame(records).drop_duplicates(["park","issue","valid"])
@@ -64,7 +83,9 @@ for (lat,lon), g in df.groupby(["lat","lon"]):
     h=data["hourly"]
     refs.append(pd.DataFrame(dict(lat=lat,lon=lon,valid=pd.to_datetime(h["time"],utc=True),
         reference=h["wind_speed_100m"])))
-df=df.merge(pd.concat(refs),on=["lat","lon","valid"],how="inner").dropna()
+df=df.merge(pd.concat(refs),on=["lat","lon","valid"],how="inner").dropna(subset=["reference","wind","direction","temp","pressure"])
+# Avoid counting colocated parks as independent weather observations.
+df=df.drop_duplicates(["lat","lon","issue","valid"])
 df.to_csv(OUT/"matched_weather.csv",index=False)
 # Split by valid time, with a seven-day embargo and issuance after test boundary.
 days=sorted(df.valid.dt.floor("D").unique())
@@ -91,7 +112,7 @@ try:
     models["XGBoost"]=XGBRegressor(n_estimators=200,max_depth=4,learning_rate=.05,n_jobs=2,random_state=42)
 except ImportError:
     pass
-preds={"physical_weather_baseline":test.wind.to_numpy()}
+preds={args.source+"_weather_baseline":test.wind.to_numpy()}
 for name,model in models.items():
     model.fit(features(train),train.reference-train.wind)
     preds[name]=np.maximum(0,test.wind.to_numpy()+model.predict(features(test)))
